@@ -38,6 +38,7 @@ type ChessClient struct {
 
 type ChessRoom struct {
 	ID      string
+	Code    string
 	Game    *chess.Game
 	Players map[string]*ChessClient
 	Ready   chan struct{}
@@ -46,10 +47,11 @@ type ChessRoom struct {
 }
 
 type ChessHub struct {
-	mu      sync.Mutex
-	waiting []*waitingPlayer
-	rooms   map[string]*ChessRoom
-	clients map[string]*ChessClient
+	mu         sync.Mutex
+	waiting    []*waitingPlayer
+	rooms      map[string]*ChessRoom
+	publicRooms map[string]*ChessRoom
+	clients    map[string]*ChessClient
 }
 
 type gameEvent struct {
@@ -59,7 +61,21 @@ type gameEvent struct {
 }
 
 func NewChessHub() *ChessHub {
-	return &ChessHub{rooms: make(map[string]*ChessRoom), clients: make(map[string]*ChessClient)}
+	return &ChessHub{
+		rooms:      make(map[string]*ChessRoom),
+		publicRooms: make(map[string]*ChessRoom),
+		clients:    make(map[string]*ChessClient),
+	}
+}
+
+const roomCodeCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+func generateRoomCode(length int) string {
+	b := make([]byte, length)
+	for i := range b {
+		b[i] = roomCodeCharset[rand.Intn(len(roomCodeCharset))]
+	}
+	return string(b)
 }
 
 func (h *ChessHub) enqueue(p *waitingPlayer) {
@@ -123,6 +139,52 @@ func (h *ChessHub) join(id string, conn *websocket.Conn) (*ChessRoom, bool, erro
 	return room, false, nil
 }
 
+func (h *ChessHub) createPublicRoom() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := 0; i < 50; i++ {
+		code := generateRoomCode(6)
+		if _, exists := h.publicRooms[code]; exists {
+			continue
+		}
+		roomID := uuid.NewString()
+		room := &ChessRoom{ID: roomID, Code: code, Players: make(map[string]*ChessClient), Ready: make(chan struct{}), Done: make(chan struct{})}
+		h.rooms[roomID] = room
+		h.publicRooms[code] = room
+		return code
+	}
+	return ""
+}
+
+func (h *ChessHub) joinPublicRoom(code string, conn *websocket.Conn) (*ChessRoom, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	room := h.publicRooms[code]
+	if room == nil {
+		return nil, false, errors.New("unknown room code")
+	}
+	if room.started {
+		return nil, false, errors.New("room already started")
+	}
+	if len(room.Players) >= 2 {
+		return nil, false, errors.New("room is full")
+	}
+	color := ColorWhite
+	if len(room.Players) == 1 {
+		color = ColorBlack
+	}
+	client := &ChessClient{ID: uuid.NewString(), RoomID: room.ID, Color: color, Conn: conn}
+	room.Players[color] = client
+	h.clients[client.ID] = client
+	if len(room.Players) == 2 {
+		room.started = true
+		room.Game = chess.NewGame(chess.UseNotation(chess.UCINotation{}))
+		close(room.Ready)
+		return room, true, nil
+	}
+	return room, false, nil
+}
+
 func (h *ChessHub) finish(room *ChessRoom) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -130,6 +192,9 @@ func (h *ChessHub) finish(room *ChessRoom) {
 		return
 	}
 	delete(h.rooms, room.ID)
+	if room.Code != "" {
+		delete(h.publicRooms, room.Code)
+	}
 	for _, player := range room.Players {
 		delete(h.clients, player.ID)
 	}
@@ -325,6 +390,59 @@ func (s *Server) JoinRoom(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) CreatePublicRoom(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("public room creation upgrade:", err)
+		return
+	}
+	defer conn.Close()
+	code := s.hub.createPublicRoom()
+	if code == "" {
+		_ = send(conn, "join_error:could_not_create_public_room")
+		return
+	}
+	if err := send(conn, code); err != nil {
+		log.Println("send public room code:", err)
+	}
+}
+
+func (s *Server) JoinPublicRoom(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("public room join upgrade:", err)
+		return
+	}
+	defer conn.Close()
+	room, start, err := s.hub.joinPublicRoom(mux.Vars(r)["room_code"], conn)
+	if err != nil {
+		_ = send(conn, "join_error:"+err.Error())
+		return
+	}
+	if start {
+		go s.hub.play(room)
+	}
+	timer := time.NewTimer(joinTimeout)
+	defer timer.Stop()
+	select {
+	case <-room.Done:
+	case <-timer.C:
+		s.hub.mu.Lock()
+		pending := !room.started
+		s.hub.mu.Unlock()
+		if pending {
+			for _, player := range room.Players {
+				if player.Conn != nil {
+					player.Conn.Close()
+				}
+			}
+			s.hub.finish(room)
+		} else {
+			<-room.Done
+		}
+	}
+}
+
 func getenv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
@@ -337,6 +455,8 @@ func main() {
 	server := &Server{hub: hub}
 	router := mux.NewRouter()
 	router.HandleFunc("/rooms", server.PickRoom)
+	router.HandleFunc("/rooms/public", server.CreatePublicRoom)
+	router.HandleFunc("/rooms/public/{room_code}", server.JoinPublicRoom)
 	router.HandleFunc("/rooms/{client_id}", server.JoinRoom)
 	port := getenv("PORT", "8080")
 	log.Printf("running chess server on port :%s...", port)
