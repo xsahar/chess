@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	ColorWhite  = "white"
-	ColorBlack  = "black"
-	joinTimeout = 60 * time.Second
+	ColorWhite   = "white"
+	ColorBlack   = "black"
+	joinTimeout  = 60 * time.Second
+	writeTimeout = 5 * time.Second
 )
 
 type matchResult struct{ id string }
@@ -26,20 +28,7 @@ type waitingPlayer struct {
 	id     string
 	result chan matchResult
 }
-type ChessHub struct {
-	mu      sync.Mutex
-	waiting []*waitingPlayer
-	rooms   map[string]*ChessRoom
-	clients map[string]*ChessClient
-}
-type ChessRoom struct {
-	ID      string
-	Game    *chess.Game
-	Players map[string]*ChessClient // keyed by color
-	Ready   chan struct{}
-	Done    chan struct{}
-	started bool
-}
+
 type ChessClient struct {
 	ID     string
 	Color  string
@@ -47,9 +36,32 @@ type ChessClient struct {
 	Conn   *websocket.Conn
 }
 
+type ChessRoom struct {
+	ID      string
+	Game    *chess.Game
+	Players map[string]*ChessClient
+	Ready   chan struct{}
+	Done    chan struct{}
+	started bool
+}
+
+type ChessHub struct {
+	mu      sync.Mutex
+	waiting []*waitingPlayer
+	rooms   map[string]*ChessRoom
+	clients map[string]*ChessClient
+}
+
+type gameEvent struct {
+	player *ChessClient
+	move   string
+	err    error
+}
+
 func NewChessHub() *ChessHub {
 	return &ChessHub{rooms: make(map[string]*ChessRoom), clients: make(map[string]*ChessClient)}
 }
+
 func (h *ChessHub) enqueue(p *waitingPlayer) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -66,13 +78,14 @@ func (h *ChessHub) enqueue(p *waitingPlayer) {
 	if rand.Intn(2) == 1 {
 		colors[0], colors[1] = colors[1], colors[0]
 	}
-	for i, p := range []*waitingPlayer{a, b} {
-		client := &ChessClient{ID: p.id, RoomID: roomID, Color: colors[i]}
-		h.clients[p.id] = client
+	for i, wp := range []*waitingPlayer{a, b} {
+		client := &ChessClient{ID: wp.id, RoomID: roomID, Color: colors[i]}
+		h.clients[wp.id] = client
 		room.Players[client.Color] = client
-		p.result <- matchResult{id: p.id}
+		wp.result <- matchResult{id: wp.id}
 	}
 }
+
 func (h *ChessHub) cancelWaiting(p *waitingPlayer) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -82,8 +95,8 @@ func (h *ChessHub) cancelWaiting(p *waitingPlayer) {
 			return
 		}
 	}
-	// If already matched, its room will expire if both players do not join.
 }
+
 func (h *ChessHub) join(id string, conn *websocket.Conn) (*ChessRoom, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -99,14 +112,17 @@ func (h *ChessHub) join(id string, conn *websocket.Conn) (*ChessRoom, bool, erro
 		return nil, false, errors.New("player already joined")
 	}
 	client.Conn = conn
-	if room.Players[ColorWhite].Conn != nil && room.Players[ColorBlack].Conn != nil && !room.started {
+	white := room.Players[ColorWhite]
+	black := room.Players[ColorBlack]
+	if white.Conn != nil && black.Conn != nil && !room.started {
 		room.started = true
-		room.Game = chess.NewGame(chess.UseNotation(chess.LongAlgebraicNotation{}))
+		room.Game = chess.NewGame(chess.UseNotation(chess.UCINotation{}))
 		close(room.Ready)
 		return room, true, nil
 	}
 	return room, false, nil
 }
+
 func (h *ChessHub) finish(room *ChessRoom) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -114,59 +130,131 @@ func (h *ChessHub) finish(room *ChessRoom) {
 		return
 	}
 	delete(h.rooms, room.ID)
-	for _, p := range room.Players {
-		delete(h.clients, p.ID)
+	for _, player := range room.Players {
+		delete(h.clients, player.ID)
 	}
 	close(room.Done)
 }
-func send(conn *websocket.Conn, msg string) error {
-	return conn.WriteMessage(websocket.TextMessage, []byte(msg))
+
+func send(conn *websocket.Conn, message string) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	return conn.WriteMessage(websocket.TextMessage, []byte(message))
 }
+
+func readPlayer(player *ChessClient, events chan<- gameEvent, done <-chan struct{}) {
+	for {
+		messageType, data, err := player.Conn.ReadMessage()
+		event := gameEvent{player: player, err: err}
+		if err == nil {
+			if messageType != websocket.TextMessage {
+				continue
+			}
+			event.move = string(data)
+		}
+		select {
+		case events <- event:
+		case <-done:
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (h *ChessHub) play(room *ChessRoom) {
 	defer h.finish(room)
+	white := room.Players[ColorWhite]
+	black := room.Players[ColorBlack]
 	defer func() {
-		for _, p := range room.Players {
-			if p.Conn != nil {
-				p.Conn.Close()
-			}
-		}
+		white.Conn.Close()
+		black.Conn.Close()
 	}()
-	white, black := room.Players[ColorWhite], room.Players[ColorBlack]
+
 	if err := send(white.Conn, ColorWhite); err != nil {
+		log.Println("send white color:", err)
 		return
 	}
 	if err := send(black.Conn, ColorBlack); err != nil {
+		log.Println("send black color:", err)
 		return
 	}
-	players := []*ChessClient{white, black}
-	turn := 0
+
+	events := make(chan gameEvent)
+	done := make(chan struct{})
+	defer close(done)
+	go readPlayer(white, events, done)
+	go readPlayer(black, events, done)
+
 	for room.Game.Outcome() == chess.NoOutcome {
-		current, other := players[turn%2], players[(turn+1)%2]
-		kind, data, err := current.Conn.ReadMessage()
-		if err != nil || kind == websocket.CloseMessage {
-			_ = send(other.Conn, "opponent_disconnected")
+		event := <-events
+		current, opponent := white, black
+		if room.Game.Position().Turn() == chess.Black {
+			current, opponent = black, white
+		}
+		if event.err != nil {
+			other := room.Players[oppositeColor(event.player.Color)]
+			if err := send(other.Conn, "opponent_disconnected"); err != nil {
+				log.Println("notify disconnect:", err)
+			}
 			return
 		}
-		if kind != websocket.TextMessage {
-			continue
-		}
-		if err := room.Game.MoveStr(string(data)); err != nil {
-			if send(current.Conn, "invalid_move:"+err.Error()) != nil {
+		if event.player != current {
+			if err := send(event.player.Conn, "invalid_move:not_your_turn"); err != nil {
+				log.Println("reject out-of-turn move:", err)
 				return
 			}
 			continue
 		}
-		if err := send(other.Conn, string(data)); err != nil {
+		move := strings.TrimSpace(event.move)
+		if err := room.Game.MoveStr(move); err != nil {
+			if sendErr := send(current.Conn, "invalid_move:"+err.Error()); sendErr != nil {
+				log.Println("reject invalid move:", sendErr)
+				return
+			}
+			continue
+		}
+		if err := send(current.Conn, "move_ok:"+move); err != nil {
+			log.Println("confirm move:", err)
 			return
 		}
-		turn++
+		if err := send(opponent.Conn, move); err != nil {
+			log.Println("relay move:", err)
+			return
+		}
 	}
+
 	result := "game_over:" + string(room.Game.Outcome()) + ":" + room.Game.Method().String()
-	_ = send(white.Conn, result)
-	_ = send(black.Conn, result)
+	if err := send(white.Conn, result); err != nil {
+		log.Println("send game over to White:", err)
+	}
+	if err := send(black.Conn, result); err != nil {
+		log.Println("send game over to Black:", err)
+	}
+
+	// Send a normal WebSocket close frame after the result messages.
+	for _, player := range []*ChessClient{white, black} {
+		err := player.Conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(writeTimeout))
+		if err != nil {
+			log.Printf("close %s connection: %v", player.Color, err)
+		}
+	}
 }
 
-var upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }} // Development only; restrict origins before deployment.
+func oppositeColor(color string) string {
+	if color == ColorWhite {
+		return ColorBlack
+	}
+	return ColorWhite
+}
+
+var upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+	return true // Development only; restrict allowed origins before public deployment.
+}}
 
 type Server struct{ hub *ChessHub }
 
@@ -193,11 +281,14 @@ func (s *Server) PickRoom(w http.ResponseWriter, r *http.Request) {
 		if err := send(conn, result.id); err != nil {
 			log.Println("send match:", err)
 		}
-		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(time.Second))
 	case <-disconnected:
 		s.hub.cancelWaiting(p)
 	}
 }
+
 func (s *Server) JoinRoom(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -218,14 +309,13 @@ func (s *Server) JoinRoom(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-room.Done:
 	case <-timer.C:
-		// Only expire rooms that never started. A started game can take longer than 60 seconds.
 		s.hub.mu.Lock()
 		pending := !room.started
 		s.hub.mu.Unlock()
 		if pending {
-			for _, p := range room.Players {
-				if p.Conn != nil {
-					p.Conn.Close()
+			for _, player := range room.Players {
+				if player.Conn != nil {
+					player.Conn.Close()
 				}
 			}
 			s.hub.finish(room)
@@ -234,12 +324,14 @@ func (s *Server) JoinRoom(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
 func getenv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
 	}
 	return fallback
 }
+
 func main() {
 	hub := NewChessHub()
 	server := &Server{hub: hub}
@@ -252,3 +344,4 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
