@@ -14,6 +14,7 @@ import GameOverModal from "../components/GameOverModal";
 import MoveHistoryModal from "../components/MoveHistoryModal";
 import { colors } from "../theme/colors";
 import { SERVER_URL } from "../config";
+import { takeGameSocketHandoff } from "../network/gameSocketHandoff";
 import type { RootStackParamList } from "../navigation/types";
 
 type Props = NativeStackScreenProps<RootStackParamList, "Game">;
@@ -36,7 +37,7 @@ const PROMOTION_OPTIONS: {
   ];
 
 export default function GameScreen({ route, navigation }: Props) {
-  const { playerID } = route.params;
+  const { playerID, roomCode } = route.params ?? {};
 
   const socketRef = useRef<WebSocket | null>(null);
   const gameRef = useRef(new Chess());
@@ -80,9 +81,12 @@ console.log("Queen:", gameRef.current.get("d8"));
     setGameOverReason("");
     setStatus("Joining game...");
 
-    const socket = new WebSocket(
-      `${SERVER_URL}/rooms/${playerID}`
-    );
+    const handoff = takeGameSocketHandoff();
+    const endpoint = roomCode
+      ? `${SERVER_URL}/rooms/public/${roomCode}`
+      : `${SERVER_URL}/rooms/${playerID}`;
+
+    const socket = handoff?.socket ?? new WebSocket(endpoint);
 
     socketRef.current = socket;
 
@@ -92,10 +96,9 @@ console.log("Queen:", gameRef.current.get("d8"));
       }
     };
 
-    socket.onmessage = event => {
+    function handleServerMessage(message: string) {
       if (!active) return;
 
-      const message = String(event.data);
       console.log("Server:", message);
 
       // Player color assignment
@@ -209,6 +212,10 @@ console.log("Queen:", gameRef.current.get("d8"));
         setFinished(true);
         setConnected(false);
       }
+    }
+
+    socket.onmessage = event => {
+      handleServerMessage(String(event.data));
     };
 
     socket.onerror = error => {
@@ -230,6 +237,11 @@ console.log("Queen:", gameRef.current.get("d8"));
       }
     };
 
+    if (handoff) {
+      handleServerMessage(handoff.color);
+      handoff.messages.forEach(handleServerMessage);
+    }
+
     return () => {
       active = false;
 
@@ -239,7 +251,7 @@ console.log("Queen:", gameRef.current.get("d8"));
         socketRef.current = null;
       }
     };
-  }, [playerID]);
+  }, [playerID, roomCode]);
 
   // Send an ordinary move or a promotion move.
   function sendMove(
@@ -531,7 +543,7 @@ console.log("Queen:", gameRef.current.get("d8"));
         {finished && (
           <Pressable
             style={styles.playAgainButton}
-            onPress={() => navigation.replace("WaitingRoom")}
+            onPress={() => navigation.replace("WaitingRoom", { mode: "quick" })}
           >
             <Text style={styles.playAgainText}>
               Find New Match
@@ -550,7 +562,7 @@ console.log("Queen:", gameRef.current.get("d8"));
         visible={isGameResult}
         result={result}
         reason={gameOverReason}
-        onPlayAgain={() => navigation.replace("WaitingRoom")}
+        onPlayAgain={() => navigation.replace("WaitingRoom", { mode: "quick" })}
       />
     </View>
   );

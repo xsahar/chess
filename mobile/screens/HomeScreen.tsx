@@ -14,7 +14,15 @@ type Props = NativeStackScreenProps<RootStackParamList, "Home">;
 
 export default function HomeScreen({ navigation }: Props) {
   function handlePlayOnline() {
-    navigation.navigate("WaitingRoom");
+    navigation.navigate("WaitingRoom", { mode: "quick" });
+  }
+
+  function handleCreatePublicGame() {
+    navigation.navigate("WaitingRoom", { mode: "create" });
+  }
+
+  function handleJoinPublicGame() {
+    navigation.navigate("WaitingRoom", { mode: "join" });
   }
 
   return (
@@ -66,10 +74,32 @@ export default function HomeScreen({ navigation }: Props) {
             onPress={handlePlayOnline}
           >
             <Text style={styles.playButtonText}>
-              Play Online
+              Quick Match
             </Text>
             <Text style={styles.arrow}>→</Text>
           </Pressable>
+
+          <View style={styles.secondaryActions}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.secondaryButton,
+                pressed && styles.buttonPressed,
+              ]}
+              onPress={handleCreatePublicGame}
+            >
+              <Text style={styles.secondaryButtonText}>Create Invite</Text>
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.secondaryButton,
+                pressed && styles.buttonPressed,
+              ]}
+              onPress={handleJoinPublicGame}
+            >
+              <Text style={styles.secondaryButtonText}>Join With Code</Text>
+            </Pressable>
+          </View>
         </View>
 
         <Text style={styles.footer}>
@@ -184,6 +214,28 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
     gap: 12,
+  },
+
+  secondaryActions: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 16,
+  },
+
+  secondaryButton: {
+    flex: 1,
+    backgroundColor: colors.surfaceElevated,
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: "center",
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+
+  secondaryButtonText: {
+    color: colors.primaryLight,
+    fontWeight: "700",
+    fontSize: 13,
   },
 
   buttonPressed: {
