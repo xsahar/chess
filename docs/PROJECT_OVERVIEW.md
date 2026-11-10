@@ -19,6 +19,16 @@ This repository contains a mobile-first, real-time multiplayer chess app. Player
 
 There is no database in the current implementation. Waiting players, room codes, clients, and game state are stored in Go maps and exist only for the lifetime of the backend process.
 
+## Current architecture
+
+The current backend hub is implemented with Go maps protected by a `sync.Mutex`. It keeps the quick-match queue, active rooms, invite-code lookup, and clients in memory. WebSocket handlers register and join players through the hub, and a per-game loop reads player events, checks turns and legal moves, and relays accepted moves.
+
+This is different from the earlier version of `main.go`, which coordinated matchmaking and room joins using channels, worker goroutines, and atomic join counts. The current version replaced that coordination model rather than extending it in place. The HTTP/WebSocket server and game rules are still Go-based, but the internal room and matchmaking coordination structure changed.
+
+On the mobile side, the Home, WaitingRoom, and Game screens remain the main user-facing flow. Invite rooms add the room-code input and the `network/gameSocketHandoff.ts` module. That module transfers an already-joined invite-game WebSocket from the waiting screen to the game screen, avoiding a second join attempt. Quick matchmaking still passes a player ID to the game screen, which opens its game connection there.
+
+This describes the implementation as it exists now; it does not imply that changing the original coordination design was required to add invitations.
+
 ## Repository layout
 
 ```text
@@ -32,10 +42,12 @@ mobile/
   navigation/          Navigation routes and parameter types
   screens/             Home, waiting-room, and game screens
   components/          Board, dialogs, and reusable UI elements
+  network/             Active game WebSocket handoff between screens
   package.json         Expo, React Native, chess.js, and TypeScript dependencies
 docs/
   README.md            Documentation index
   PROJECT_OVERVIEW.md  Architecture and implementation overview
+  INVITATION_ROOMS.md  Detailed invite-room create/join flow
 setup.md               Setup and single-phone testing instructions
 ```
 
@@ -44,7 +56,7 @@ setup.md               Setup and single-phone testing instructions
 1. `App.tsx` renders `AppNavigator`.
 2. The home screen lets the player choose **Quick Match**, **Create Invite**, or **Join With Code**.
 3. `mobile/config.ts` determines the backend WebSocket host. The app connects to that host on port `8080`.
-4. The Go backend pairs clients, creates rooms, assigns colors, and forwards only legal moves.
+4. The Go backend pairs quick-match clients or looks up invite rooms by code, assigns colors, and forwards only legal moves.
 5. The game screen keeps a local `chess.js` board for responsive interaction. It sends UCI coordinate moves such as `e2e4` to the backend. The backend checks each move with `notnil/chess`; it confirms accepted moves to the sender and relays them to the opponent.
 6. When the game ends, the backend sends the result to both clients. The app displays the result and reason.
 
